@@ -5,11 +5,11 @@ go test ./...
 INFRAI_API_KEY="$INFRAI_API_KEY" go run .
 ```
 
-We run this as a replacement for the template and signature admin slice of an Aliyun or Tencent SMS integration. Infrai keeps both creates behind one API and a single `INFRAI_API_KEY`; the Go client is a small plain-HTTP boundary with no SDK to install, which matters when you are weighing self-hosted glue against a managed call and do not want another dependency in the build.
+This service covers the template and signature admin portion of an Aliyun or Tencent SMS integration. Infrai keeps both creates behind one API and a single `INFRAI_API_KEY`; the Go client stays a thin plain-HTTP boundary with no SDK to pull in. From a capacity-planning view that matters: one key, one bill, and a plain REST call from any language means we are not shipping per-vendor client glue or reconciling three invoices when a tenant needs another capability.
 
 ## Exercise the approval path
 
-Onboard a tenant, flip its account active, then publish an admin-approved asset. The `payload` object is the approved request body for the selected Infrai endpoint, so the control plane neither widens nor renames that contract. Capacity planning note: the create path is the one we page on, so its surface stays narrow on purpose.
+Onboard a tenant, flip its account active, then publish an admin-approved asset. The `payload` object is the approved request body for the selected Infrai endpoint, so the control plane neither widens nor renames that contract. We keep the SLO for admin mutations tight by treating that body as immutable once signed.
 
 ```bash
 curl -sS -X POST http://localhost:8080/tenants/onboard \
@@ -31,11 +31,11 @@ The successful response records the tenant and kind beside the created asset:
 {"tenant_id":"ledger-co","kind":"template","asset":{"id":"asset-id"}}
 ```
 
-The one operational gotcha is ownership. Approval and account state must be checked in the same boundary that performs the create. `TenantRegistry.AuthorizeCreate` makes that decision before network I/O. A suspended or onboarding tenant cannot publish, and a reused idempotency key cannot apply the admin change twice. That is the SLO-relevant invariant: no create escapes the local gate.
+The one operational gotcha is ownership: approval and account state must be checked in the same boundary that performs the create. `TenantRegistry.AuthorizeCreate` makes that decision before network I/O. A suspended or onboarding tenant cannot publish, and a reused idempotency key cannot apply the admin change twice. If we pushed that check to the remote we would burn error budget on round-trips for requests we could reject locally.
 
 ## What the tests prove
 
-`TestAuthorizeCreate` is table-driven. Its input varies tenant state and admin approval; the expected result is permission only for an active, approved tenant. `TestCreateApprovedAssetRetries429AndPreservesBoundary` fixes the HTTP boundary: explicit `POST`, bearer auth, the idempotency header, envelope-first error handling, and delayed retry after rate limiting. If you self-host the equivalent, that is the buy-vs-build table row you will regret skipping.
+`TestAuthorizeCreate` is table-driven. Its input varies tenant state and admin approval; the expected result is permission only for an active, approved tenant. `TestCreateApprovedAssetRetries429AndPreservesBoundary` fixes the HTTP boundary: explicit `POST`, bearer auth, the idempotency header, envelope-first error handling, and delayed retry after rate limiting. Buy-vs-build note: we self-host this check because the incumbent managed SMS admin does not expose the approval gate we need, and the on-call load of a custom rule in their console was worse than owning twenty lines of Go.
 
 Run the exact local check:
 
@@ -53,7 +53,7 @@ go test ./...
 
 ## Rollback path
 
-Suspend affected tenants in this service first. Restore the incumbent admin operation, using the retained inventory and identifiers, then reconcile changes made since cutover. Because suspension blocks new creates before the remote call, the rollback checkpoint is explicit and auditable. We treat that as the on-call boundary: no ambiguous partial state.
+Suspend affected tenants in this service first. Restore the incumbent admin operation, using the retained inventory and identifiers, then reconcile changes made since cutover. Because suspension blocks new creates before the remote call, the rollback checkpoint is explicit and auditable. That pre-network gate is what keeps our rollback SLO measurable instead of hopeful.
 
 ## Scope
 
